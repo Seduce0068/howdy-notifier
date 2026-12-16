@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 use notify::event::AccessKind;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
@@ -40,7 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("HOWDY_NOTIFY_SOUND must be an absolute path: {sound_path}").into());
     }
     if !sudo_user.is_empty() && !is_valid_username(&sudo_user) {
-        return Err(format!("HOWDY_SUDO_USER is not a valid non-root username: {sudo_user}").into());
+        return Err(
+            format!("HOWDY_SUDO_USER is not a valid non-root username: {sudo_user}").into(),
+        );
     }
 
     println!("Monitoring: {device_path}");
@@ -208,7 +211,10 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(args, vec!["-n", "-u", "alice", PAPLAY_BIN, "/tmp/sound.wav"]);
+        assert_eq!(
+            args,
+            vec!["-n", "-u", "alice", PAPLAY_BIN, "/tmp/sound.wav"]
+        );
     }
 
     #[test]
