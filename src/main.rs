@@ -67,9 +67,38 @@ fn env_or_default(key: &str, default: &str) -> Result<String, Box<dyn std::error
     }
 }
 
-/// root とシステムアカウント形式を弾く。POSIX ユーザー名の慣用形のみ許可する。
+const SYSTEM_USERS: &[&str] = &[
+    "nobody",
+    "daemon",
+    "bin",
+    "sys",
+    "sync",
+    "games",
+    "man",
+    "lp",
+    "mail",
+    "news",
+    "uucp",
+    "proxy",
+    "www-data",
+    "backup",
+    "list",
+    "irc",
+    "_apt",
+    "messagebus",
+    "sshd",
+    "polkitd",
+    "uuidd",
+];
+
+/// root とシステムアカウントを弾く。POSIX ユーザー名の慣用形のみ許可する。
 fn is_valid_username(name: &str) -> bool {
-    if name == "root" || name.is_empty() || name.len() > 32 {
+    if name == "root"
+        || SYSTEM_USERS.contains(&name)
+        || name.starts_with("systemd-")
+        || name.is_empty()
+        || name.len() > 32
+    {
         return false;
     }
     let mut chars = name.chars();
@@ -91,6 +120,10 @@ fn watch_loop(
     let sound_for_event = sound.clone();
     let user_for_event = sudo_user.to_string();
 
+    let watch_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let watch_error_cb = std::sync::Arc::clone(&watch_error);
+
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| match res {
             Ok(event) => {
@@ -110,7 +143,12 @@ fn watch_loop(
                 }
                 play_notification(&sound_for_event, &user_for_event);
             }
-            Err(err) => eprintln!("監視エラー: {err}"),
+            Err(err) => {
+                eprintln!("監視エラー: {err}");
+                if let Ok(mut slot) = watch_error_cb.lock() {
+                    *slot = Some(format!("watch backend error: {err}"));
+                }
+            }
         },
         Config::default(),
     )?;
@@ -119,6 +157,9 @@ fn watch_loop(
 
     loop {
         thread::sleep(Duration::from_secs(1));
+        if let Ok(Some(message)) = watch_error.lock().map(|slot| slot.clone()) {
+            return Err(message.into());
+        }
     }
 }
 
@@ -145,7 +186,7 @@ fn play_notification(sound_path: &Path, user: &str) {
         return;
     }
     {
-        let mut last = LAST_PLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let last = LAST_PLAY.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(started) = *last {
             if started.elapsed() < PLAY_COOLDOWN {
                 PLAYING.store(false, Ordering::SeqCst);
@@ -153,10 +194,16 @@ fn play_notification(sound_path: &Path, user: &str) {
                 return;
             }
         }
-        *last = Some(Instant::now());
     }
     match build_player(sound_path, user).spawn() {
-        Ok(child) => reap_in_background(child),
+        Ok(child) => {
+            // Record the cooldown start only after a successful spawn, so a
+            // failed launch does not suppress the next valid notification.
+            let mut last = LAST_PLAY.lock().unwrap_or_else(|e| e.into_inner());
+            *last = Some(Instant::now());
+            drop(last);
+            reap_in_background(child);
+        }
         Err(err) => {
             PLAYING.store(false, Ordering::SeqCst);
             eprintln!(
@@ -222,6 +269,9 @@ mod tests {
         assert!(is_valid_username("alice"));
         assert!(is_valid_username("_svc-1"));
         assert!(!is_valid_username("root"));
+        assert!(!is_valid_username("nobody"));
+        assert!(!is_valid_username("daemon"));
+        assert!(!is_valid_username("systemd-resolved"));
         assert!(!is_valid_username(""));
         assert!(!is_valid_username("Alice"));
         assert!(!is_valid_username("-root"));
