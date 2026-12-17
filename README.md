@@ -20,7 +20,7 @@ export HOWDY_SUDO_USER=notification-user
 
 ### 前提条件
 
-- 通知音は `/usr/bin/sudo -n -u <HOWDY_SUDO_USER> /usr/bin/paplay <音声ファイル>` で非対話実行します。対象ユーザーとしてパスワードなしで paplay を実行できる sudoers 設定が必要です（例: `<実行ユーザー> ALL=(notification-user) NOPASSWD: /usr/bin/paplay`）。
+- 通知音は `/usr/bin/sudo -n -u <HOWDY_SUDO_USER> -- /usr/bin/paplay -- <音声ファイル>` で非対話実行します。対象ユーザーとしてパスワードなしで paplay を実行できる sudoers 設定が必要です（例: `<実行ユーザー> ALL=(notification-user) NOPASSWD: /usr/bin/paplay`）。
 - 対象ユーザーは PulseAudio セッションへ接続できる必要があります。
 - カメラデバイスへの読み取り権限が必要です（root 実行または `video` グループ等）。
 - 常駐実行する場合は systemd ユーザーサービス等で起動してください（デバイス不存在時は自動で再試行します）。
