@@ -317,7 +317,15 @@ mod tests {
             .collect();
         assert_eq!(
             args,
-            vec!["-n", "-u", "alice", "--", PAPLAY_BIN, "--", "/tmp/sound.wav"]
+            vec![
+                "-n",
+                "-u",
+                "alice",
+                "--",
+                PAPLAY_BIN,
+                "--",
+                "/tmp/sound.wav"
+            ]
         );
     }
 
@@ -333,16 +341,19 @@ mod tests {
     #[test]
     fn classify_event_triggers_reconnect_on_device_removal() {
         let watched = Path::new("/dev/video2");
-        let remove_event = Event::new(EventKind::Remove(RemoveKind::File))
-            .add_path(watched.to_path_buf());
-        assert_eq!(classify_event(&remove_event, watched), WatchAction::Reconnect);
+        let remove_event =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(watched.to_path_buf());
+        assert_eq!(
+            classify_event(&remove_event, watched),
+            WatchAction::Reconnect
+        );
 
         let open_event = Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
             .add_path(watched.to_path_buf());
         assert_eq!(classify_event(&open_event, watched), WatchAction::Notify);
 
-        let other_path = Event::new(EventKind::Remove(RemoveKind::File))
-            .add_path(PathBuf::from("/dev/video0"));
+        let other_path =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from("/dev/video0"));
         assert_eq!(classify_event(&other_path, watched), WatchAction::Ignore);
     }
 
