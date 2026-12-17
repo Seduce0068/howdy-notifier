@@ -1,0 +1,33 @@
+name: pr-harness-guard
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-author-harness:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify Author-Harness metadata in PR body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - << 'PY'
+          import os, re, sys
+
+          body = os.environ.get("PR_BODY", "")
+          m = re.search(r"(?im)^Author-Harness:\s*(dsh|agy|opencode|gemini|human)\s*$", body)
+          if not m:
+              print("::error::PR body must include a line 'Author-Harness: <dsh|agy|opencode|gemini|human>' for cross-harness merge separation.")
+              sys.exit(1)
+          print(f"Verified Author-Harness: {m.group(1).lower()}")
+          PY
