@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#![forbid(unsafe_code)]
+
 use notify::event::{AccessKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
@@ -61,6 +63,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("Monitoring: {device_path}");
+    if sudo_user.is_empty() {
+        eprintln!(
+            "HOWDY_SUDO_USER is not set; camera access will be logged without sound notification"
+        );
+    }
 
     // デバイス不存在時などは終了せず、再試行して再接続に追随する。
     loop {
@@ -71,14 +78,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// 絶対パスかつ親ディレクトリ参照 (`..`) や NUL 文字を含まないことを検証する。
+/// 絶対パスかつファイル名を持ち、親ディレクトリ参照 (`..`) や制御文字を含まないことを検証する。
 fn validate_absolute_clean_path(name: &str, raw: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(format!("{name} must be a non-empty valid path").into());
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!("{name} must be a non-empty path without control characters").into());
     }
     let path = Path::new(raw);
     if !path.is_absolute() {
         return Err(format!("{name} must be an absolute path: {raw}").into());
+    }
+    if path.file_name().is_none() {
+        return Err(format!("{name} must refer to a file or device path, not root: {raw}").into());
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(format!("{name} must not contain parent traversal ('..'): {raw}").into());
@@ -426,5 +436,22 @@ mod tests {
         assert!(!is_valid_username("Alice"));
         assert!(!is_valid_username("-root"));
         assert!(!is_valid_username("a/b"));
+    }
+
+    #[test]
+    fn validate_absolute_clean_path_rejects_control_chars_and_root() {
+        assert!(validate_absolute_clean_path("P", "/").is_err());
+        assert!(validate_absolute_clean_path("P", "///").is_err());
+        assert!(validate_absolute_clean_path("P", "/dev/video2\nforged").is_err());
+        assert!(validate_absolute_clean_path("P", "/dev/video2\r").is_err());
+        assert!(validate_absolute_clean_path("P", "/dev/video2\x1b[31m").is_err());
+    }
+
+    #[test]
+    fn username_validation_enforces_length_bounds() {
+        let len_32 = "a".repeat(32);
+        let len_33 = "a".repeat(33);
+        assert!(is_valid_username(&len_32));
+        assert!(!is_valid_username(&len_33));
     }
 }
