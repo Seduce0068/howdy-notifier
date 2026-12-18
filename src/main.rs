@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use notify::event::AccessKind;
+use notify::event::{AccessKind, ModifyKind, RenameMode};
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,9 +151,12 @@ fn classify_event(event: &notify::Event, watched_device: &Path) -> WatchAction {
     }
     match event.kind {
         notify::EventKind::Access(AccessKind::Open(_)) => WatchAction::Notify,
-        // USB カメラの抜去などでデバイスノードが削除された場合、inotify ウォッチが
+        // USB カメラの抜去やリネームでデバイスノードが失われた場合、inotify ウォッチが
         // 失効したまま無期限に待機しないよう再接続ループへ戻す。
-        notify::EventKind::Remove(_) => WatchAction::Reconnect,
+        notify::EventKind::Remove(_)
+        | notify::EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Both)) => {
+            WatchAction::Reconnect
+        }
         _ => WatchAction::Ignore,
     }
 }
@@ -169,19 +172,15 @@ fn watch_loop(
     let sound_for_event = sound.clone();
     let user_for_event = sudo_user.to_string();
 
-    let watch_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let watch_error_cb = std::sync::Arc::clone(&watch_error);
+    let (error_tx, error_rx) = mpsc::channel::<String>();
 
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| match res {
             Ok(event) => match classify_event(&event, &device_for_watch) {
                 WatchAction::Ignore => {}
                 WatchAction::Reconnect => {
-                    eprintln!("監視対象デバイスが削除されました; 再監視を予約します");
-                    if let Ok(mut slot) = watch_error_cb.lock() {
-                        *slot = Some("watched device removed".to_string());
-                    }
+                    eprintln!("監視対象デバイスが削除または移動されました; 再監視を予約します");
+                    let _ = error_tx.send("watched device removed or renamed".to_string());
                 }
                 WatchAction::Notify => {
                     println!("Camera accessed!");
@@ -194,9 +193,7 @@ fn watch_loop(
             },
             Err(err) => {
                 eprintln!("監視エラー: {err}");
-                if let Ok(mut slot) = watch_error_cb.lock() {
-                    *slot = Some(format!("watch backend error: {err}"));
-                }
+                let _ = error_tx.send(format!("watch backend error: {err}"));
             }
         },
         Config::default(),
@@ -204,11 +201,10 @@ fn watch_loop(
 
     watcher.watch(&device, RecursiveMode::NonRecursive)?;
 
-    loop {
-        thread::sleep(Duration::from_secs(1));
-        if let Ok(Some(message)) = watch_error.lock().map(|slot| slot.clone()) {
-            return Err(message.into());
-        }
+    // ポーリングせずチャネルで待機し、デバイス抜去・監視エラー時に即座に再接続へ戻る。
+    match error_rx.recv() {
+        Ok(message) => Err(message.into()),
+        Err(_) => Err("watch callback channel disconnected".into()),
     }
 }
 
@@ -261,13 +257,34 @@ fn play_notification(sound_path: &Path, user: &str) {
     }
 }
 
+/// スロットに残っている子プロセスを確実に終了・回収する。
+fn kill_and_reap_slot(child_slot: &Mutex<Option<Child>>) -> bool {
+    let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut child) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+        true
+    } else {
+        false
+    }
+}
+
 /// 監視スレッドを塞がないよう、待機と回収は別スレッドで行う。
 /// 期限を超えた子プロセスは kill して必ず回収する。
-fn reap_in_background(mut child: Child, guard: PlayingGuard) {
+fn reap_in_background(child: Child, guard: PlayingGuard) {
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_for_thread = Arc::clone(&child_slot);
     let spawned = thread::Builder::new()
         .name("howdy-reaper".to_string())
         .spawn(move || {
             let _guard = guard;
+            let Some(mut child) = child_for_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
+                return;
+            };
             let deadline = Instant::now() + PLAY_TIMEOUT;
             loop {
                 match child.try_wait() {
@@ -295,16 +312,16 @@ fn reap_in_background(mut child: Child, guard: PlayingGuard) {
         });
     if let Err(err) = spawned {
         eprintln!("回収スレッドを起動できませんでした ({err}); 子プロセスを終了します");
-        // spawn に失敗した場合、guard はクロージャ側で消費されないよう別途処理できないため
-        // すでに move された guard は drop 済み。子プロセスは確実に終了・回収する。
-        let _ = err;
+        // spawn に失敗した場合、クロージャは実行されずに drop されるため guard は
+        // 解放済み。共有スロットから子プロセスを取り出して確実に終了・回収する。
+        kill_and_reap_slot(&child_slot);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{AccessMode, RemoveKind};
+    use notify::event::{AccessMode, ModifyKind, RemoveKind, RenameMode};
     use notify::{Event, EventKind};
 
     #[test]
@@ -339,12 +356,26 @@ mod tests {
     }
 
     #[test]
-    fn classify_event_triggers_reconnect_on_device_removal() {
+    fn classify_event_triggers_reconnect_on_device_removal_or_rename() {
         let watched = Path::new("/dev/video2");
         let remove_event =
             Event::new(EventKind::Remove(RemoveKind::File)).add_path(watched.to_path_buf());
         assert_eq!(
             classify_event(&remove_event, watched),
+            WatchAction::Reconnect
+        );
+
+        let rename_from_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(watched.to_path_buf());
+        assert_eq!(
+            classify_event(&rename_from_event, watched),
+            WatchAction::Reconnect
+        );
+
+        let rename_both_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(watched.to_path_buf());
+        assert_eq!(
+            classify_event(&rename_both_event, watched),
             WatchAction::Reconnect
         );
 
@@ -355,6 +386,20 @@ mod tests {
         let other_path =
             Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from("/dev/video0"));
         assert_eq!(classify_event(&other_path, watched), WatchAction::Ignore);
+    }
+
+    #[test]
+    fn kill_and_reap_slot_terminates_and_reaps_child() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let slot = Mutex::new(Some(child));
+        assert!(kill_and_reap_slot(&slot));
+        assert!(!kill_and_reap_slot(&slot));
     }
 
     #[test]
