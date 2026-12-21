@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@88e1b25b9f89a88a53844e87c20e527bea98142a # v1
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@667414117310831c2bafe5c94dad04e42a36e2cb # v1
     with:
       warn_rs_bytes: 45000
       max_rs_bytes: 49999
@@ -28,12 +28,12 @@ jobs:
       clippy_args: "-D clippy::undocumented_unsafe_blocks"
 
   secrets:
-    uses: Seduce0068/workflows/.github/workflows/secret-gates.yml@88e1b25b9f89a88a53844e87c20e527bea98142a # v1
+    uses: Seduce0068/workflows/.github/workflows/secret-gates.yml@667414117310831c2bafe5c94dad04e42a36e2cb # v1
     with:
       timeout_minutes: 15
 
   lint-gates:
     if: github.event_name == 'pull_request'
-    uses: Seduce0068/workflows/.github/workflows/lint-gates.yml@88e1b25b9f89a88a53844e87c20e527bea98142a # v1
+    uses: Seduce0068/workflows/.github/workflows/lint-gates.yml@667414117310831c2bafe5c94dad04e42a36e2cb # v1
     with:
       mode: diff
