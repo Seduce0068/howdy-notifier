@@ -1,6 +1,6 @@
 # howdy-notifier
 
-カメラデバイスへのアクセス（open）を検知して通知音を鳴らす Rust ツール。Howdy の認証結果そのものは取得しない。
+Linux の inotify でカメラデバイスへのアクセス（open）を検知して通知音を鳴らす Rust ツール。Howdy の認証結果そのものは取得しない。
 
 ## 設定
 

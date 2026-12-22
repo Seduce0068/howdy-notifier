@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #![forbid(unsafe_code)]
 
-use notify::event::{AccessKind, ModifyKind, RenameMode};
-use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+use inotify::{EventMask, Inotify, WatchMask};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -155,19 +154,15 @@ enum WatchAction {
     Reconnect,
 }
 
-fn classify_event(event: &notify::Event, watched_device: &Path) -> WatchAction {
-    if !event.paths.iter().any(|p| p == watched_device) {
-        return WatchAction::Ignore;
-    }
-    match event.kind {
-        notify::EventKind::Access(AccessKind::Open(_)) => WatchAction::Notify,
+fn classify_mask(mask: EventMask) -> WatchAction {
+    if mask.contains(EventMask::OPEN) {
+        WatchAction::Notify
+    } else if mask.intersects(EventMask::DELETE_SELF | EventMask::MOVE_SELF | EventMask::IGNORED) {
         // USB カメラの抜去やリネームでデバイスノードが失われた場合、inotify ウォッチが
         // 失効したまま無期限に待機しないよう再接続ループへ戻す。
-        notify::EventKind::Remove(_)
-        | notify::EventKind::Modify(ModifyKind::Name(RenameMode::From | RenameMode::Both)) => {
-            WatchAction::Reconnect
-        }
-        _ => WatchAction::Ignore,
+        WatchAction::Reconnect
+    } else {
+        WatchAction::Ignore
     }
 }
 
@@ -178,43 +173,33 @@ fn watch_loop(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let device = PathBuf::from(device_path);
     let sound = PathBuf::from(sound_path);
-    let device_for_watch = device.clone();
-    let sound_for_event = sound.clone();
-    let user_for_event = sudo_user.to_string();
 
-    let (error_tx, error_rx) = mpsc::channel::<String>();
+    let mut inotify = Inotify::init()?;
+    inotify.add_watch(
+        &device,
+        WatchMask::OPEN | WatchMask::DELETE_SELF | WatchMask::MOVE_SELF,
+    )?;
 
-    let mut watcher = RecommendedWatcher::new(
-        move |res: notify::Result<notify::Event>| match res {
-            Ok(event) => match classify_event(&event, &device_for_watch) {
+    let mut buffer = [0u8; 4096];
+    loop {
+        let events = inotify.read_events_blocking(&mut buffer)?;
+        for event in events {
+            match classify_mask(event.mask) {
                 WatchAction::Ignore => {}
                 WatchAction::Reconnect => {
                     eprintln!("監視対象デバイスが削除または移動されました; 再監視を予約します");
-                    let _ = error_tx.send("watched device removed or renamed".to_string());
+                    return Err("watched device removed or renamed".into());
                 }
                 WatchAction::Notify => {
                     println!("Camera accessed!");
-                    if user_for_event.is_empty() {
+                    if sudo_user.is_empty() {
                         eprintln!("HOWDY_SUDO_USER is not set; skipping sound notification");
-                        return;
+                        continue;
                     }
-                    play_notification(&sound_for_event, &user_for_event);
+                    play_notification(&sound, sudo_user);
                 }
-            },
-            Err(err) => {
-                eprintln!("監視エラー: {err}");
-                let _ = error_tx.send(format!("watch backend error: {err}"));
             }
-        },
-        Config::default(),
-    )?;
-
-    watcher.watch(&device, RecursiveMode::NonRecursive)?;
-
-    // ポーリングせずチャネルで待機し、デバイス抜去・監視エラー時に即座に再接続へ戻る。
-    match error_rx.recv() {
-        Ok(message) => Err(message.into()),
-        Err(_) => Err("watch callback channel disconnected".into()),
+        }
     }
 }
 
@@ -331,8 +316,8 @@ fn reap_in_background(child: Child, guard: PlayingGuard) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{AccessMode, ModifyKind, RemoveKind, RenameMode};
-    use notify::{Event, EventKind};
+    use std::fs::File;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn build_player_uses_sudo_with_target_user_and_option_terminators() {
@@ -366,36 +351,66 @@ mod tests {
     }
 
     #[test]
-    fn classify_event_triggers_reconnect_on_device_removal_or_rename() {
-        let watched = Path::new("/dev/video2");
-        let remove_event =
-            Event::new(EventKind::Remove(RemoveKind::File)).add_path(watched.to_path_buf());
+    fn classify_mask_maps_open_to_notify_and_self_events_to_reconnect() {
+        assert_eq!(classify_mask(EventMask::OPEN), WatchAction::Notify);
         assert_eq!(
-            classify_event(&remove_event, watched),
+            classify_mask(EventMask::DELETE_SELF),
             WatchAction::Reconnect
         );
+        assert_eq!(classify_mask(EventMask::MOVE_SELF), WatchAction::Reconnect);
+        assert_eq!(classify_mask(EventMask::IGNORED), WatchAction::Reconnect);
+        assert_eq!(classify_mask(EventMask::ACCESS), WatchAction::Ignore);
+    }
 
-        let rename_from_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
-            .add_path(watched.to_path_buf());
-        assert_eq!(
-            classify_event(&rename_from_event, watched),
-            WatchAction::Reconnect
-        );
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_delivers_open_event_for_watched_file() {
+        struct TempFile(PathBuf);
 
-        let rename_both_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
-            .add_path(watched.to_path_buf());
-        assert_eq!(
-            classify_event(&rename_both_event, watched),
-            WatchAction::Reconnect
-        );
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
 
-        let open_event = Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
-            .add_path(watched.to_path_buf());
-        assert_eq!(classify_event(&open_event, watched), WatchAction::Notify);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        let temp = TempFile(env::temp_dir().join(format!(
+            "howdy-notifier-open-{}-{unique}",
+            std::process::id()
+        )));
+        File::create(&temp.0).expect("create temp file");
 
-        let other_path =
-            Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from("/dev/video0"));
-        assert_eq!(classify_event(&other_path, watched), WatchAction::Ignore);
+        let mut inotify = Inotify::init().expect("init inotify");
+        inotify
+            .add_watch(&temp.0, WatchMask::OPEN)
+            .expect("watch temp file");
+
+        let opened_path = temp.0.clone();
+        let opener = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            File::open(&opened_path).expect("open watched file");
+        });
+
+        // 読み取りは非ブロッキングなので、イベント到着まで期限付きでポーリングする。
+        let mut buffer = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_open = false;
+        while Instant::now() < deadline && !saw_open {
+            let events = inotify
+                .read_events(&mut buffer)
+                .expect("read inotify events");
+            saw_open = events
+                .into_iter()
+                .any(|event| event.mask.contains(EventMask::OPEN));
+            if !saw_open {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        opener.join().expect("opener thread");
+        assert!(saw_open, "OPEN event was not delivered within the timeout");
     }
 
     #[test]
