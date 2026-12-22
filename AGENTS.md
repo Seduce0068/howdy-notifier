@@ -5,13 +5,13 @@ Repository instructions for `howdy-notifier` (`AGPL-3.0-or-later`).
 ## Overview
 
 Single-crate Rust CLI (`edition = "2021"`) that watches a Linux camera device
-for `open` access events using `notify` and plays a notification sound via
+for `open` access events using `inotify` and plays a notification sound via
 non-interactive `sudo` + `paplay`. It does not read Howdy authentication
 results.
 
 ## Entrypoints
 
-- `Cargo.toml` / `Cargo.lock`: crate manifest (`howdy-notifier`, `notify`).
+- `Cargo.toml` / `Cargo.lock`: crate manifest (`howdy-notifier`, `inotify`).
 - `src/main.rs`: camera device watcher and audio notification runner.
 - `.github/workflows/ci.yml`: delegates to `Seduce0068/workflows`
   (`rust-gates.yml` and `secret-gates.yml`).
