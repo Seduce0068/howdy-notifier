@@ -55,10 +55,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     validate_absolute_clean_path("HOWDY_CAMERA_DEVICE", &device_path)?;
     validate_absolute_clean_path("HOWDY_NOTIFY_SOUND", &sound_path)?;
-    if !sudo_user.is_empty() && !is_valid_username(&sudo_user) {
-        return Err(
-            format!("HOWDY_SUDO_USER is not a valid non-root username: {sudo_user}").into(),
-        );
+    if !sudo_user.is_empty() {
+        validate_sudo_user(&sudo_user)?;
     }
 
     println!("Monitoring: {device_path}");
@@ -145,6 +143,49 @@ fn is_valid_username(name: &str) -> bool {
     };
     (first.is_ascii_lowercase() || first == '_')
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+const PASSWD_PATH: &str = "/etc/passwd";
+
+/// UID が一般ユーザーとして扱える範囲かを判定する。システムアカウント
+/// (UID < 1000) と nobody (65534) は通知音の再生ユーザーにできない。
+fn is_allowed_uid(uid: u32) -> bool {
+    uid >= 1000 && uid != 65534
+}
+
+/// passwd 形式の行からユーザーの UID を引く。書式が壊れた行は無視し、
+/// 同じ名前の有効な行があればそれを採用する。
+fn lookup_uid(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        fields.next()?;
+        let uid = fields.next()?.parse::<u32>().ok()?;
+        (name == user).then_some(uid)
+    })
+}
+
+/// passwd 内容からユーザーの UID を解決し、一般ユーザーの範囲かを判定する純関数。
+/// 見つからない・範囲外なら Err（呼び出し側は拒否する）。
+fn resolve_allowed_uid(passwd: &str, user: &str) -> Result<u32, String> {
+    let uid = lookup_uid(passwd, user).ok_or_else(|| format!("user not found: {user}"))?;
+    if !is_allowed_uid(uid) {
+        return Err(format!("uid {uid} is not a regular user: {user}"));
+    }
+    Ok(uid)
+}
+
+/// HOWDY_SUDO_USER の名前と UID を検証する。passwd を読めない場合は
+/// 安全側に倒して拒否する（fail-closed）。
+fn validate_sudo_user(user: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if !is_valid_username(user) {
+        return Err(format!("HOWDY_SUDO_USER is not a valid non-root username: {user}").into());
+    }
+    let passwd = std::fs::read_to_string(PASSWD_PATH)
+        .map_err(|err| format!("cannot read {PASSWD_PATH}: {err}"))?;
+    resolve_allowed_uid(&passwd, user)
+        .map_err(|err| format!("HOWDY_SUDO_USER is not allowed: {err}"))?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -489,5 +530,35 @@ mod tests {
         let len_33 = "a".repeat(33);
         assert!(is_valid_username(&len_32));
         assert!(!is_valid_username(&len_33));
+    }
+
+    const PASSWD_FIXTURE: &str = "\
+root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+dhcpcd:x:100:101:dhcpcd:/var/lib/dhcpcd:/usr/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+";
+
+    #[test]
+    fn uid_validation_rejects_root_system_and_nobody() {
+        assert!(resolve_allowed_uid(PASSWD_FIXTURE, "root").is_err());
+        assert!(resolve_allowed_uid(PASSWD_FIXTURE, "daemon").is_err());
+        assert!(resolve_allowed_uid(PASSWD_FIXTURE, "dhcpcd").is_err());
+        assert!(resolve_allowed_uid(PASSWD_FIXTURE, "nobody").is_err());
+        assert_eq!(resolve_allowed_uid(PASSWD_FIXTURE, "alice"), Ok(1000));
+        assert!(resolve_allowed_uid(PASSWD_FIXTURE, "charlie").is_err());
+    }
+
+    #[test]
+    fn uid_validation_ignores_malformed_passwd_lines() {
+        let passwd = "\
+alice:x:not-a-number:1000:Alice:/home/alice:/bin/bash
+broken
+bob
+alice:x:1000:1000:Alice:/home/alice:/bin/bash
+";
+        assert_eq!(resolve_allowed_uid(passwd, "alice"), Ok(1000));
+        assert!(resolve_allowed_uid(passwd, "bob").is_err());
     }
 }
