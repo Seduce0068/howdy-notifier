@@ -256,12 +256,17 @@ fn play_notification(sound_path: &Path, user: &str) {
 fn kill_and_reap_slot(child_slot: &Mutex<Option<Child>>) -> bool {
     let mut slot = child_slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut child) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_and_reap_child(&mut child);
         true
     } else {
         false
     }
+}
+
+/// 子プロセスを終了させ、ゾンビを残さないよう必ず回収する。
+fn kill_and_reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 監視スレッドを塞がないよう、待機と回収は別スレッドで行う。
@@ -292,14 +297,14 @@ fn reap_in_background(child: Child, guard: PlayingGuard) {
                     Ok(None) => {
                         if Instant::now() >= deadline {
                             eprintln!("通知音プロセスがタイムアウトしたため終了させます");
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_and_reap_child(&mut child);
                             break;
                         }
                         thread::sleep(Duration::from_millis(50));
                     }
                     Err(err) => {
                         eprintln!("通知音プロセスの待機に失敗しました: {err}");
+                        kill_and_reap_child(&mut child);
                         break;
                     }
                 }
@@ -425,6 +430,22 @@ mod tests {
         let slot = Mutex::new(Some(child));
         assert!(kill_and_reap_slot(&slot));
         assert!(!kill_and_reap_slot(&slot));
+    }
+
+    #[test]
+    fn kill_and_reap_child_terminates_and_waits() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        kill_and_reap_child(&mut child);
+        // wait 済みなら try_wait は保存された終了状態を返し、再度ブロックしない。
+        let status = child.try_wait().expect("try_wait after reap");
+        assert!(status.is_some(), "child must be reaped");
+        assert!(!status.expect("status").success());
     }
 
     #[test]
