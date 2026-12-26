@@ -15,4 +15,4 @@ concurrency:
 
 jobs:
   check-author-harness:
-    uses: Seduce0068/workflows/.github/workflows/pr-harness-guard.yml@bd3ab5b3c609522cb43d32f4b62334138d76e0e7 # v1
+    uses: Seduce0068/workflows/.github/workflows/pr-harness-guard.yml@1e0332949a80ae1e76070f306adddfb720ae158a # v1
