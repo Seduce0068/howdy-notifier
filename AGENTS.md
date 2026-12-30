@@ -15,6 +15,8 @@ results.
 - `src/main.rs`: camera device watcher and audio notification runner.
 - `.github/workflows/ci.yml`: delegates to `Seduce0068/workflows`
   (`rust-gates.yml` and `secret-gates.yml`).
+- `.github/workflows/repo-hygiene.yml`: delegates lint and PR metadata checks
+  (`lint-gates.yml` and `pr-harness-guard.yml`).
 - `README.md`: runtime environment variables and sudoers prerequisites.
 
 ## Environment Variables
