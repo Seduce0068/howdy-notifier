@@ -10,7 +10,7 @@ Linux の inotify でカメラデバイスへのアクセス（open）を検知�
 | --- | --- | --- |
 | `HOWDY_CAMERA_DEVICE` | `/dev/video2` | 監視対象のカメラデバイス（絶対パス必須） |
 | `HOWDY_NOTIFY_SOUND` | `/usr/share/sounds/alsa/Front_Center.wav` | 再生する音声ファイル（絶対パス必須） |
-| `HOWDY_SUDO_USER` | （未設定） | 未設定の場合は音声通知をスキップする（`root` やシステムアカウントは指定不可） |
+| `HOWDY_SUDO_USER` | （未設定） | 未設定の場合は音声通知をスキップする（UID 1000 未満・`nobody` を含むシステムアカウントは指定不可） |
 
 ```bash
 export HOWDY_CAMERA_DEVICE=/dev/video2
